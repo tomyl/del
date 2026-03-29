@@ -2,10 +2,12 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -34,6 +36,7 @@ type options struct {
 	oneFileSystem bool
 	interactive   interactiveMode
 	emptyTrash    bool
+	undo          bool
 	showHelp      bool
 	showVersion   bool
 }
@@ -65,6 +68,10 @@ func main() {
 			fmt.Fprintln(os.Stderr, "--empty-trash cannot be combined with paths")
 			os.Exit(2)
 		}
+		if opts.undo {
+			fmt.Fprintln(os.Stderr, "--empty-trash cannot be combined with --undo")
+			os.Exit(2)
+		}
 		if err := trash.Empty(); err != nil {
 			fmt.Fprintf(os.Stderr, "failed to empty trash: %v\n", err)
 			os.Exit(1)
@@ -72,6 +79,20 @@ func main() {
 		if opts.verbose {
 			fmt.Println("emptied trash")
 		}
+		return
+	}
+
+	if opts.undo {
+		if len(paths) > 0 {
+			fmt.Fprintln(os.Stderr, "--undo cannot be combined with paths")
+			os.Exit(2)
+		}
+		entries, files, bytes, err := trash.UndoLast()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "failed to undo: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("restored %d item(s): %d file(s), %s\n", entries, files, humanizeBytes(bytes))
 		return
 	}
 
@@ -102,6 +123,9 @@ func main() {
 	}
 
 	hadErr := false
+	movedFiles := int64(0)
+	movedBytes := int64(0)
+	undoEntries := make([]undoEntry, 0, len(tasks))
 	for _, t := range tasks {
 		if opts.interactive == interactiveAlways {
 			ok, err := prompt(fmt.Sprintf("remove %q by moving to trash? ", t.path))
@@ -115,7 +139,18 @@ func main() {
 			}
 		}
 
-		if err := trash.Move(t.path); err != nil {
+		files, bytes, statErr := pathStats(t.path)
+		if statErr != nil {
+			if opts.force && (errors.Is(statErr, os.ErrNotExist) || errors.Is(statErr, fs.ErrNotExist)) {
+				continue
+			}
+			fmt.Fprintf(os.Stderr, "cannot remove %q: %v\n", t.path, statErr)
+			hadErr = true
+			continue
+		}
+
+		entry, err := trash.Move(t.path)
+		if err != nil {
 			if opts.force && (errors.Is(err, os.ErrNotExist) || errors.Is(err, fs.ErrNotExist)) {
 				continue
 			}
@@ -126,7 +161,19 @@ func main() {
 		if opts.verbose {
 			fmt.Printf("trashed %q\n", t.path)
 		}
+		entry.Files = files
+		entry.Bytes = bytes
+		undoEntries = append(undoEntries, entry)
+		movedFiles += files
+		movedBytes += bytes
 	}
+
+	if len(undoEntries) > 0 {
+		if err := trash.SaveUndo(undoEntries); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: failed to save undo metadata: %v\n", err)
+		}
+	}
+	fmt.Printf("moved %d file(s) to trash, %s\n", movedFiles, humanizeBytes(movedBytes))
 
 	if hadErr {
 		os.Exit(1)
@@ -264,7 +311,7 @@ func prompt(q string) (bool, error) {
 }
 
 func parseArgs(args []string) (options, []string, error) {
-	opts := options{preserveRoot: true}
+	opts := options{preserveRoot: true, interactive: interactiveAlways}
 	paths := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -308,6 +355,8 @@ func parseArgs(args []string) (options, []string, error) {
 				opts.oneFileSystem = true
 			case "empty-trash":
 				opts.emptyTrash = true
+			case "undo":
+				opts.undo = true
 			default:
 				return options{}, nil, fmt.Errorf("unrecognized option %q", a)
 			}
@@ -328,6 +377,8 @@ func parseArgs(args []string) (options, []string, error) {
 				opts.dir = true
 			case 'v':
 				opts.verbose = true
+			case 'u':
+				opts.undo = true
 			default:
 				return options{}, nil, fmt.Errorf("invalid option -- %q", string(c))
 			}
@@ -340,6 +391,19 @@ type trashManager struct {
 	root     string
 	filesDir string
 	infoDir  string
+	undoFile string
+}
+
+type undoEntry struct {
+	OriginalPath string `json:"original_path"`
+	TrashName    string `json:"trash_name"`
+	Files        int64  `json:"files"`
+	Bytes        int64  `json:"bytes"`
+}
+
+type undoState struct {
+	CreatedAt string      `json:"created_at"`
+	Entries   []undoEntry `json:"entries"`
 }
 
 func newTrashManager() (*trashManager, error) {
@@ -356,6 +420,7 @@ func newTrashManager() (*trashManager, error) {
 		root:     root,
 		filesDir: filepath.Join(root, "files"),
 		infoDir:  filepath.Join(root, "info"),
+		undoFile: filepath.Join(root, ".del-last-undo.json"),
 	}
 	if err := os.MkdirAll(m.filesDir, 0o700); err != nil {
 		return nil, err
@@ -366,40 +431,43 @@ func newTrashManager() (*trashManager, error) {
 	return m, nil
 }
 
-func (m *trashManager) Move(path string) error {
+func (m *trashManager) Move(path string) (undoEntry, error) {
 	origAbs, err := filepath.Abs(path)
 	if err != nil {
-		return err
+		return undoEntry{}, err
 	}
 	if _, err := os.Lstat(origAbs); err != nil {
-		return err
+		return undoEntry{}, err
 	}
 
 	name := filepath.Base(origAbs)
 	dstName, err := m.uniqueName(name)
 	if err != nil {
-		return err
+		return undoEntry{}, err
 	}
 	dstPath := filepath.Join(m.filesDir, dstName)
 
 	if err := os.Rename(origAbs, dstPath); err != nil {
 		if linkErr, ok := err.(*os.LinkError); !ok || linkErr.Err != syscall.EXDEV {
-			return err
+			return undoEntry{}, err
 		}
 		if err := copyPath(origAbs, dstPath); err != nil {
-			return err
+			return undoEntry{}, err
 		}
 		if err := os.RemoveAll(origAbs); err != nil {
 			_ = os.RemoveAll(dstPath)
-			return err
+			return undoEntry{}, err
 		}
 	}
 
 	if err := m.writeInfo(dstName, origAbs); err != nil {
 		_ = os.RemoveAll(dstPath)
-		return err
+		return undoEntry{}, err
 	}
-	return nil
+	return undoEntry{
+		OriginalPath: origAbs,
+		TrashName:    dstName,
+	}, nil
 }
 
 func (m *trashManager) uniqueName(base string) (string, error) {
@@ -512,11 +580,130 @@ func (m *trashManager) Empty() error {
 	return nil
 }
 
+func (m *trashManager) SaveUndo(entries []undoEntry) error {
+	state := undoState{
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+		Entries:   entries,
+	}
+	b, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(m.undoFile, b, 0o600)
+}
+
+func (m *trashManager) UndoLast() (int, int64, int64, error) {
+	b, err := os.ReadFile(m.undoFile)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return 0, 0, 0, fmt.Errorf("nothing to undo")
+		}
+		return 0, 0, 0, err
+	}
+	var state undoState
+	if err := json.Unmarshal(b, &state); err != nil {
+		return 0, 0, 0, err
+	}
+	if len(state.Entries) == 0 {
+		return 0, 0, 0, fmt.Errorf("nothing to undo")
+	}
+
+	restoredEntries := 0
+	restoredFiles := int64(0)
+	restoredBytes := int64(0)
+	for _, entry := range state.Entries {
+		src := filepath.Join(m.filesDir, entry.TrashName)
+		if _, err := os.Lstat(src); err != nil {
+			return restoredEntries, restoredFiles, restoredBytes, fmt.Errorf("missing trashed item %q: %w", entry.TrashName, err)
+		}
+		if _, err := os.Lstat(entry.OriginalPath); err == nil {
+			return restoredEntries, restoredFiles, restoredBytes, fmt.Errorf("original path already exists: %q", entry.OriginalPath)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return restoredEntries, restoredFiles, restoredBytes, err
+		}
+		if err := os.MkdirAll(filepath.Dir(entry.OriginalPath), 0o755); err != nil {
+			return restoredEntries, restoredFiles, restoredBytes, err
+		}
+		if err := restorePath(src, entry.OriginalPath); err != nil {
+			return restoredEntries, restoredFiles, restoredBytes, err
+		}
+		if err := os.Remove(filepath.Join(m.infoDir, entry.TrashName+".trashinfo")); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return restoredEntries, restoredFiles, restoredBytes, err
+		}
+		restoredEntries++
+		restoredFiles += entry.Files
+		restoredBytes += entry.Bytes
+	}
+
+	if err := os.Remove(m.undoFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return restoredEntries, restoredFiles, restoredBytes, err
+	}
+	return restoredEntries, restoredFiles, restoredBytes, nil
+}
+
+func restorePath(src, dst string) error {
+	if err := os.Rename(src, dst); err != nil {
+		if linkErr, ok := err.(*os.LinkError); !ok || linkErr.Err != syscall.EXDEV {
+			return err
+		}
+		if err := copyPath(src, dst); err != nil {
+			return err
+		}
+		return os.RemoveAll(src)
+	}
+	return nil
+}
+
+func pathStats(path string) (int64, int64, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	mode := info.Mode()
+	if mode.IsRegular() {
+		return 1, info.Size(), nil
+	}
+	if mode.IsDir() {
+		entries, err := os.ReadDir(path)
+		if err != nil {
+			return 0, 0, err
+		}
+		files := int64(0)
+		bytes := int64(0)
+		for _, e := range entries {
+			fc, bc, err := pathStats(filepath.Join(path, e.Name()))
+			if err != nil {
+				return 0, 0, err
+			}
+			files += fc
+			bytes += bc
+		}
+		return files, bytes, nil
+	}
+	return 1, 0, nil
+}
+
+func humanizeBytes(n int64) string {
+	if n < 1024 {
+		return fmt.Sprintf("%d B", n)
+	}
+	units := []string{"KiB", "MiB", "GiB", "TiB", "PiB"}
+	f := float64(n)
+	exp := int(math.Log(f) / math.Log(1024))
+	if exp > len(units) {
+		exp = len(units)
+	}
+	divisor := math.Pow(1024, float64(exp))
+	value := f / divisor
+	return fmt.Sprintf("%.1f %s", value, units[exp-1])
+}
+
 func printHelp() {
 	fmt.Println(`Usage: del [OPTION]... [FILE]...
 Move FILE(s) to desktop trash instead of unlinking.
 
   -f, --force                 ignore nonexistent files, never prompt
+  -u, --undo                  restore the most recent trash operation
   -i                          prompt before every removal
   -I                          prompt once before removing more than three files, or recursively
       --interactive[=WHEN]    prompt according to WHEN: never, once, always
