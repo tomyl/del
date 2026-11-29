@@ -57,8 +57,8 @@ func (m *trashManager) Log(w io.Writer, path string) error {
 	}
 	fmt.Fprintln(table, header)
 	for _, entry := range entries {
-		fmt.Fprintf(table, "%q\t%s\t%s\t%d", entry.id, entry.trashedAt.Format(time.RFC3339),
-			entry.file.ModTime().Format(time.RFC3339Nano), entry.file.Size())
+		fmt.Fprintf(table, "%q\t%s\t%s\t%d", entry.id, entry.trashedAt.Local().Format(time.DateTime),
+			entry.file.ModTime().Local().Format(time.DateTime), entry.file.Size())
 		if path == "" {
 			fmt.Fprintf(table, "\t%q", entry.originalPath)
 		}

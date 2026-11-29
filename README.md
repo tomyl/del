@@ -51,7 +51,7 @@ del --empty-trash
 
 - `-f`, `--force`: ignore nonexistent files, never prompt
 - `-u`, `--undo`: restore the most recent trash operation
-- `--log [FILE]` lists entries newest first with their IDs, trash times, stored modification times, and sizes in bytes. Without a file, it shows the original path for each entry and lists each trashed directory as one entry. With a file, it also finds copies of that path inside trashed directories. The list comes from the shared desktop trash, so it can include entries from `bak` and other apps.
+- `--log [FILE]` lists entries newest first with their IDs, trash times, stored modification times, and sizes in bytes. Times use local `YYYY-MM-DD HH:MM:SS` format. Without a file, it shows the original path for each entry and lists each trashed directory as one entry. With a file, it also finds copies of that path inside trashed directories. The list comes from the shared desktop trash, so it can include entries from `bak` and other apps.
 - `-i`: prompt before every removal
 - `-I`: prompt once before removing more than three files, or recursively
 - `--interactive[=WHEN]`: prompt according to `never`, `once`, `always`

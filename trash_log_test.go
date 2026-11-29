@@ -26,7 +26,7 @@ func TestTrashLog(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	mtime := time.Unix(1700000000, 0)
+	mtime := time.Unix(1700000000, 123456789)
 	name := "notes +%.txt"
 	original := filepath.Join(root, "project", name)
 	old := filepath.Join(trash.filesDir, "a-old")
@@ -58,8 +58,12 @@ func TestTrashLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines = strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
-	if len(lines) != 3 || !strings.HasPrefix(lines[1], `"z-directory"`) || !strings.HasSuffix(lines[1], "  3") ||
-		!strings.Contains(lines[2], mtime.Format(time.RFC3339Nano)) || !strings.HasSuffix(lines[2], "  5") {
+	if len(lines) != 3 || !strings.HasPrefix(lines[1], `"z-directory"`) || !strings.HasSuffix(lines[1], "  3") {
 		t.Fatalf("unexpected file history:\n%s", &out)
+	}
+	fields := strings.Fields(lines[2])
+	if len(fields) != 6 || strings.Join(fields[1:3], " ") != "2024-01-01 15:04:05" ||
+		strings.Join(fields[3:5], " ") != mtime.Local().Format(time.DateTime) || fields[5] != "5" {
+		t.Errorf("unexpected file history row: %q", lines[2])
 	}
 }
