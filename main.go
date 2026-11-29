@@ -37,6 +37,7 @@ type options struct {
 	interactive   interactiveMode
 	emptyTrash    bool
 	undo          bool
+	log           bool
 	showHelp      bool
 	showVersion   bool
 }
@@ -57,10 +58,32 @@ func main() {
 		return
 	}
 
-	trash, err := newTrashManager()
+	var logPath string
+	if opts.log {
+		if opts.emptyTrash || opts.undo {
+			fmt.Fprintln(os.Stderr, "--log cannot be combined with --empty-trash or --undo")
+			os.Exit(2)
+		}
+		if len(paths) > 1 || (len(paths) == 1 && paths[0] == "") {
+			fmt.Fprintln(os.Stderr, "--log accepts at most one file")
+			os.Exit(2)
+		}
+		if len(paths) == 1 {
+			logPath = paths[0]
+		}
+	}
+
+	trash, err := newTrashManager(!opts.log)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to initialize trash: %v\n", err)
 		os.Exit(1)
+	}
+	if opts.log {
+		if err := trash.Log(os.Stdout, logPath); err != nil {
+			fmt.Fprintf(os.Stderr, "failed to list trash: %v\n", err)
+			os.Exit(1)
+		}
+		return
 	}
 
 	if opts.emptyTrash {
@@ -357,6 +380,8 @@ func parseArgs(args []string) (options, []string, error) {
 				opts.emptyTrash = true
 			case "undo":
 				opts.undo = true
+			case "log":
+				opts.log = true
 			default:
 				return options{}, nil, fmt.Errorf("unrecognized option %q", a)
 			}
@@ -406,7 +431,7 @@ type undoState struct {
 	Entries   []undoEntry `json:"entries"`
 }
 
-func newTrashManager() (*trashManager, error) {
+func newTrashManager(create bool) (*trashManager, error) {
 	xdg := os.Getenv("XDG_DATA_HOME")
 	if xdg == "" {
 		home, err := os.UserHomeDir()
@@ -421,6 +446,9 @@ func newTrashManager() (*trashManager, error) {
 		filesDir: filepath.Join(root, "files"),
 		infoDir:  filepath.Join(root, "info"),
 		undoFile: filepath.Join(root, ".del-last-undo.json"),
+	}
+	if !create {
+		return m, nil
 	}
 	if err := os.MkdirAll(m.filesDir, 0o700); err != nil {
 		return nil, err
@@ -474,7 +502,7 @@ func (m *trashManager) uniqueName(base string) (string, error) {
 	candidate := base
 	for i := 0; i < 10000; i++ {
 		f := filepath.Join(m.filesDir, candidate)
-		inf := filepath.Join(m.infoDir, candidate+".trashinfo")
+		inf := filepath.Join(m.infoDir, candidate+trashInfoSuffix)
 		_, ferr := os.Lstat(f)
 		_, ierr := os.Lstat(inf)
 		if errors.Is(ferr, fs.ErrNotExist) && errors.Is(ierr, fs.ErrNotExist) {
@@ -487,9 +515,9 @@ func (m *trashManager) uniqueName(base string) (string, error) {
 
 func (m *trashManager) writeInfo(name, originalPath string) error {
 	encoded := encodeTrashPath(originalPath)
-	ts := time.Now().Local().Format("2006-01-02T15:04:05")
-	content := "[Trash Info]\nPath=" + encoded + "\nDeletionDate=" + ts + "\n"
-	infoPath := filepath.Join(m.infoDir, name+".trashinfo")
+	ts := time.Now().Local().Format(trashInfoTimeLayout)
+	content := trashInfoHeader + "\nPath=" + encoded + "\nDeletionDate=" + ts + "\n"
+	infoPath := filepath.Join(m.infoDir, name+trashInfoSuffix)
 	return os.WriteFile(infoPath, []byte(content), 0o600)
 }
 
@@ -627,7 +655,7 @@ func (m *trashManager) UndoLast() (int, int64, int64, error) {
 		if err := restorePath(src, entry.OriginalPath); err != nil {
 			return restoredEntries, restoredFiles, restoredBytes, err
 		}
-		if err := os.Remove(filepath.Join(m.infoDir, entry.TrashName+".trashinfo")); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := os.Remove(filepath.Join(m.infoDir, entry.TrashName+trashInfoSuffix)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return restoredEntries, restoredFiles, restoredBytes, err
 		}
 		restoredEntries++
@@ -700,10 +728,12 @@ func humanizeBytes(n int64) string {
 
 func printHelp() {
 	fmt.Println(`Usage: del [OPTION]... [FILE]...
+       del --log [FILE]
 Move FILE(s) to desktop trash instead of unlinking.
 
   -f, --force                 ignore nonexistent files, never prompt
   -u, --undo                  restore the most recent trash operation
+      --log                   list trash entries newest first, optionally for one file
   -i                          prompt before every removal
   -I                          prompt once before removing more than three files, or recursively
       --interactive[=WHEN]    prompt according to WHEN: never, once, always
